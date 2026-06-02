@@ -1,0 +1,95 @@
+---
+- name: Generate and apply DataVolumes from VM volumes
+  hosts: localhost
+  gather_facts: false
+
+  vars:
+    namespace: p1f
+    csv_file: ./vm_disks.csv
+    output_dir: ./dvfiles
+    access_mode: ReadWriteMany
+    volume_mode: Block
+
+  tasks:
+    - name: Create local output dir
+      ansible.builtin.file:
+        path: "{{ output_dir }}"
+        state: directory
+        mode: "0755"
+
+    - name: Read CSV file
+      community.general.read_csv:
+        path: "{{ csv_file }}"
+      register: csv_data
+
+    - name: Get unique VM names
+      ansible.builtin.set_fact:
+        vm_names: "{{ csv_data.list | map(attribute='VM') | unique | list }}"
+
+    - name: Get VM definitions from OpenShift
+      kubernetes.core.k8s_info:
+        api_version: kubevirt.io/v1
+        kind: VirtualMachine
+        name: "{{ item }}"
+        namespace: "{{ namespace }}"
+      loop: "{{ vm_names }}"
+      register: vm_defs
+
+    - name: Save VM definitions as backup YAMLs
+      ansible.builtin.copy:
+        dest: "{{ output_dir }}/{{ item.item }}-bak.yaml"
+        mode: "0644"
+        content: "{{ item.resources[0] | to_nice_yaml }}"
+      loop: "{{ vm_defs.results }}"
+      when:
+        - item.resources is defined
+        - item.resources | length > 0
+
+    - name: Build VM lookup
+      ansible.builtin.set_fact:
+        vm_lookup: "{{ vm_lookup | default({}) | combine({item.item: item.resources[0]}) }}"
+      loop: "{{ vm_defs.results }}"
+
+    - name: Create DataVolume YAML files locally
+      vars:
+        vm_name: "{{ item.VM }}"
+        disk_id: "{{ item.Disk }}"
+        vol_name: "vol-{{ disk_id }}"
+        vm_obj: "{{ vm_lookup[vm_name] }}"
+        matched_vol: >-
+          {{
+            vm_obj.spec.template.spec.volumes
+            | selectattr('name', 'equalto', vol_name)
+            | first
+          }}
+        source_pvc: "{{ matched_vol.persistentVolumeClaim.claimName }}"
+        dv_name: "{{ vm_name }}-{{ disk_id }}"
+      ansible.builtin.copy:
+        dest: "{{ output_dir }}/{{ dv_name }}.yaml"
+        mode: "0644"
+        content: |
+          apiVersion: cdi.kubevirt.io/v1beta1
+          kind: DataVolume
+          metadata:
+            name: {{ dv_name }}
+            namespace: {{ namespace }}
+          spec:
+            source:
+              pvc:
+                namespace: {{ namespace }}
+                name: {{ source_pvc }}
+            storage:
+              resources:
+                requests:
+                  storage: {{ item.Size }}Gi
+              storageClassName: {{ item['Storage class'] }}
+              accessModes:
+                - {{ access_mode }}
+              volumeMode: {{ volume_mode }}
+      loop: "{{ csv_data.list }}"
+
+    - name: Apply generated DataVolume YAML files
+      kubernetes.core.k8s:
+        state: present
+        src: "{{ output_dir }}/{{ item.VM }}-{{ item.Disk }}.yaml"
+      loop: "{{ csv_data.list }}"
